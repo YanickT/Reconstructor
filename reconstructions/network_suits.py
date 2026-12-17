@@ -1,6 +1,7 @@
 from typing import Union, Iterable, List, Tuple, Optional, Callable
 import warnings
 import time
+import copy
 import torch
 import torch.nn as nn
 
@@ -35,6 +36,7 @@ class Network:
                  test_data: Iterable,
                  its: int,
                  optimizer: torch.optim.Optimizer,
+                 steps = None,
                  verbose: bool = False,
                  stop_f: Callable = None,
                  metric_fs: List[Callable] = None) -> Tuple[List[float]]:
@@ -53,10 +55,16 @@ class Network:
         """
         metrics = []
         t1 = time.time()
+        counter = 0
         for i in range(its):
             self.model.train()
             for index, (inp, out) in enumerate(train_data):
                 print(f"\r{index} / {len(train_data)}", end="")
+
+                if not (steps is None) and steps >= counter:
+                    break
+                counter += 1
+
                 o = out.to(self.device, non_blocking=True)
                 inp_ = inp.to(self.device, non_blocking=True)  # .to(memory_format=torch.channels_last)
 
@@ -144,12 +152,59 @@ class ContraNetwork:
 
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=(self.device.type == "cuda"))
 
+        # for later reset
+        self.initial_conet_state = [
+            copy.deepcopy(layer.state_dict())
+            for layer in self.conet
+        ]
+
+        self.initial_optimizer_state = [
+            None if opt is None else copy.deepcopy(opt.state_dict())
+            for opt in self.optimiers
+        ]
+
+        self.initial_scaler_state = copy.deepcopy(
+            self.scaler.state_dict()
+        )
+
     def __len__(self) -> int:
         """
         Get length of network == number of reconstruction networks
         :return: int = number of reconstruction networks
         """
         return self.length
+
+    def reset(self):
+        """
+        Reset all reconstruction networks and their optimizers
+        exactly to their state directly after initialization.
+        """
+
+        # reset reconstruction-network weights
+        for layer, state in zip(
+                self.conet,
+                self.initial_conet_state
+        ):
+            layer.load_state_dict(
+                copy.deepcopy(state)
+            )
+
+        # reset optimizer states
+        for opt, state in zip(
+                self.optimiers,
+                self.initial_optimizer_state
+        ):
+            if opt is None:
+                continue
+
+            opt.load_state_dict(
+                copy.deepcopy(state)
+            )
+
+        # reset AMP scaler
+        self.scaler.load_state_dict(
+            copy.deepcopy(self.initial_scaler_state)
+        )
 
     def set_train_mode(self):
         """
@@ -196,6 +251,18 @@ class ContraNetwork:
                 continue
             opt.load_state_dict(opt_dict)
 
+    def invert_lvl(self, lvl: int, y: torch.tensor) -> torch.tensor:
+        """
+        Invert the activation of the single layer at depth lvl
+        :param lvl: int = level to invert activation
+        :param y: torch.tensor = activation of that layer
+        :return: torch.tensor = estimation for the activation before that layer
+        """
+        self.conet[lvl].eval()
+        with torch.no_grad():
+            res = self.conet[lvl](y)
+        return res
+
     def train(self, train_data: Iterable, its: int = 1, verbose: bool = True, steps=None):
         """
         Train all reconstruction networks
@@ -219,6 +286,7 @@ class ContraNetwork:
                         enabled=(self.device.type == "cuda")
                 ):
                     for f, c, opt in zip(self.net, self.conet, self.optimiers):
+                        
                         # forward pass
                         with torch.no_grad():
                             x_ = f(x)
@@ -297,4 +365,37 @@ class ContraNetwork:
                 images.append(x_back.detach().cpu())
 
         print(f"Cascade done in {time.time() - t1}s")
+        return images
+
+    def forward_activations(self, inp: torch.tensor) -> List[torch.tensor]:
+        """
+        Calculate the reconstructions for each layer of network for the provided inp data. This is done by
+        combining the reconstruction networks into cascades for each depth in the forward network
+        :param inp: torch.tensor = input to propagate through net and determine the reconstructions for
+        :return: List[torch.tensor] = reconstructions for every layer
+        """
+        t1 = time.time()
+
+        self.set_eval_mode()
+
+        x_forward = inp.to(self.device)
+        images = [x_forward.detach().cpu()]
+        with torch.no_grad():
+            indices = {}
+            output_sizes = {}
+            for i, f in enumerate(self.net):
+                if i >= len(self.conet):
+                    break
+
+                # forward pass through the network
+                shape = x_forward.shape
+                x_forward = f(x_forward)
+                if isinstance(x_forward, tuple):
+                    indices[i] = x_forward[1]
+                    output_sizes[i] = shape
+                    x_forward = x_forward[0]
+
+                images.append(x_forward.detach().cpu())
+
+        # print(f"Forward done in {time.time() - t1}s")
         return images

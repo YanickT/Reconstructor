@@ -236,7 +236,7 @@ def get_conet_layout(model: Iterable[nn.Module], batch: torch.tensor, device: st
             activation_function = module.activation.__class__
             activation_function = nn.Identity if activation_function == None.__class__ else activation_function
             with torch.no_grad():
-                x = module(x)
+                x = module.to(device)(x)
                 dimensions.append(tuple(x.shape))
 
         else:
